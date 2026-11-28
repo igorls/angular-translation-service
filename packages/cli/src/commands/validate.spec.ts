@@ -130,4 +130,61 @@ describe('validateTranslations', () => {
         expect(enResult).toBeDefined();
         expect(enResult!.missing).toContain('footer');
     });
+
+    it('should exit with code 1 in --strict mode when issues exist (U1)', async () => {
+        setupLanguages({
+            en: { common: { title: 'Hello', missing: 'Missing' } },
+            'pt-BR': { common: { title: 'Olá' } },
+        });
+
+        const originalExit = process.exit;
+        let exitCode: number | undefined;
+        process.exit = ((code?: number) => { exitCode = code; }) as any;
+
+        try {
+            await validateTranslations({ input: TEST_DIR, defaultLang: 'en', strict: true });
+            expect(exitCode).toBe(1);
+        } finally {
+            process.exit = originalExit;
+        }
+    });
+
+    it('should ignore dotfiles like .ats-hashes.json (U3)', async () => {
+        setupLanguages({
+            en: { common: { title: 'Hello' } },
+            'pt-BR': { common: { title: 'Olá' } },
+        });
+        writeFileSync(join(TEST_DIR, 'pt-BR', '.ats-hashes.json'), JSON.stringify({ 'common:title': 'hash' }));
+
+        const results = await validateTranslations({ input: TEST_DIR, defaultLang: 'en' });
+        expect(results).toHaveLength(0);
+    });
+
+    it('should validate CLDR plurals per locale (en vs pt-BR) (U4)', async () => {
+        setupLanguages({
+            en: {
+                common: {
+                    items: { '=0': 'None', one: '1', other: '{n}' },
+                },
+            },
+            'pt-BR': {
+                common: {
+                    items: { '=0': 'Nenhum', one: '1', many: '{n}', other: '{n}' },
+                },
+            },
+        });
+
+        const validResults = await validateTranslations({ input: TEST_DIR, defaultLang: 'en' });
+        expect(validResults).toHaveLength(0);
+
+        // Now remove pt-BR 'many' and add invalid 'few'
+        writeFileSync(
+            join(TEST_DIR, 'pt-BR', 'common.json'),
+            JSON.stringify({ items: { '=0': 'Nenhum', one: '1', few: 'poucos', other: '{n}' } }),
+        );
+        const invalidResults = await validateTranslations({ input: TEST_DIR, defaultLang: 'en' });
+        expect(invalidResults).toHaveLength(1);
+        expect(invalidResults[0].missing).toContain('items.many');
+        expect(invalidResults[0].extra).toContain('items.few');
+    });
 });

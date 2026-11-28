@@ -45,7 +45,22 @@ export function provideTranslation(
     config: TranslationConfig,
 ): EnvironmentProviders {
     return makeEnvironmentProviders([
-        { provide: TRANSLATION_CONFIG, useValue: config },
+        {
+            provide: TRANSLATION_CONFIG,
+            useFactory: (): TranslationConfig => {
+                // Invoke loaderFactory inside Angular's injection context so
+                // consumers can call `inject(...)` cleanly.
+                const loader = config.loaderFactory
+                    ? config.loaderFactory()
+                    : config.loader;
+                if (!loader) {
+                    throw new Error(
+                        '[angular-translation-service] provideTranslation() requires either `loader` or `loaderFactory`.',
+                    );
+                }
+                return { ...config, loader };
+            },
+        },
         // Preload core namespaces + set up TransferState bridge
         provideAppInitializer(() => {
             const i18n = inject(TranslationService);

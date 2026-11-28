@@ -1,6 +1,6 @@
-import { existsSync, readdirSync, readFileSync, mkdirSync } from 'fs';
+import { existsSync, readFileSync, mkdirSync } from 'fs';
 import { join } from 'path';
-import { writeJsonFile } from '../../utils';
+import { listNamespaceFiles, writeJsonFile } from '../../utils';
 import { emptyValues } from '../helpers';
 import type { HandlerContext } from '../types';
 
@@ -23,7 +23,7 @@ export async function handleAddLanguage(
     mkdirSync(langDir, { recursive: true });
     const defaultLang = ctx.discovery.languages[0];
     const defaultDir = join(ctx.discovery.i18nDir, defaultLang);
-    const files = readdirSync(defaultDir).filter((f) => f.endsWith('.json'));
+    const files = listNamespaceFiles(defaultDir);
 
     for (const file of files) {
         const data = JSON.parse(readFileSync(join(defaultDir, file), 'utf-8'));

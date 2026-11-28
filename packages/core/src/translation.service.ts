@@ -1,5 +1,4 @@
 import {
-    ApplicationRef,
     Injectable,
     Signal,
     computed,
@@ -11,13 +10,21 @@ import {
 import {
     TRANSLATION_CONFIG,
     CURRENT_LANGUAGE,
+    type PluralForms,
     type TranslationConfig,
     type TranslationKey,
+    type TranslationLoader,
     type TranslationNamespace,
     type TranslationNamespaces,
     type TranslationParams,
 } from './types';
 import { createRecursiveProxy } from './recursive-proxy';
+import {
+    detectBrowserLanguage,
+    readStorageLanguage,
+    writeStorageLanguage,
+} from './language-detection';
+import { isPluralForms, selectPluralForm } from './plural';
 
 /** Type alias for the nested dictionary structure */
 type DictionaryMap = Map<string, Map<string, Record<string, unknown>>>;
@@ -64,13 +71,18 @@ export function resolveDottedPath(
  * API surface:
  * - select(scope)   → Signal<T | undefined> — scope proxy for template access
  * - translate(key)  → Signal<string>         — single key signal (cached)
+ * - plural(key, n)  → Signal<string>         — reactive CLDR plural resolution
  * - instant(key)    → string                 — imperative, non-reactive
- * - setLang(lang)   → Promise<void>          — switch language at runtime
- * - ensureNamespaces(ns[]) → Promise<void>   — pre-load namespaces
+ * - instantPlural(key, n) → string           — imperative CLDR plural resolution
+ * - setLang(lang)   → Promise<void>          — atomic language switch
+ * - ensureNamespaces(ns[]) → Promise<void>   — pre-load namespaces (retries on prior failure)
  */
 @Injectable({ providedIn: 'root' })
 export class TranslationService {
     private readonly config: TranslationConfig;
+
+    /** Resolved translation loader (from `config.loader` or `config.loaderFactory`) */
+    private readonly loader: TranslationLoader;
 
     /** Separator between namespace and key path (default ':') */
     private readonly sep: string;
@@ -84,12 +96,11 @@ export class TranslationService {
     /**
      * Flat namespace dictionaries: lang -> namespace -> data.
      * Stored as a signal so computed() reads automatically track mutations.
-     * (Audit #2 — replaces manual version counter anti-pattern)
      */
     private readonly dictionaries: WritableSignal<DictionaryMap>;
 
-    /** Loading promises dedup: namespace -> Promise */
-    private readonly loadingPromises = new Map<string, Promise<void>>();
+    /** In-flight namespace fetches dedup: `${lang}:${namespace}` -> Promise<data | null> */
+    private readonly inFlightLoads = new Map<string, Promise<Record<string, unknown> | null>>();
 
     /** All namespaces ever requested (not just loaded) — fixes setLang() race condition (DT v3 #4) */
     private readonly requestedNamespaces = new Set<string>();
@@ -106,8 +117,11 @@ export class TranslationService {
     /** Signal cache for select() — keyed by namespace */
     private readonly scopeCache = new Map<string, Signal<Record<string, unknown> | undefined>>();
 
-    /** ApplicationRef for triggering CD in zoneless mode after async loads */
-    private readonly appRef: ApplicationRef | null;
+    /** Memoized scope proxies keyed by underlying dictionary object and path */
+    private readonly scopeProxyCache = new WeakMap<object, Map<string, Record<string, unknown>>>();
+
+    /** Monotonic epoch to guard against concurrent setLang() races */
+    private langSwitchEpoch = 0;
 
     /**
      * Angular DI constructor.
@@ -115,8 +129,8 @@ export class TranslationService {
      */
     constructor() {
         this.config = inject(TRANSLATION_CONFIG);
+        this.loader = this.resolveLoader(this.config);
         const ssrLang = inject(CURRENT_LANGUAGE, { optional: true });
-        this.appRef = inject(ApplicationRef, { optional: true });
         this.sep = this.config.namespaceSeparator ?? ':';
         this.supportedLangs = Object.freeze([...this.config.supportedLangs]);
         this.dictionaries = signal(new Map());
@@ -137,17 +151,18 @@ export class TranslationService {
     static create(config: TranslationConfig, ssrLang?: string): TranslationService {
         const instance = Object.create(TranslationService.prototype) as TranslationService;
 
-        // Initialize private fields manually
         (instance as any).config = config;
-        (instance as any).appRef = null; // No DI in static factory
+        (instance as any).loader = instance.resolveLoader(config);
         (instance as any).sep = config.namespaceSeparator ?? ':';
         (instance as any).supportedLangs = Object.freeze([...config.supportedLangs]);
         (instance as any).dictionaries = signal(new Map() as DictionaryMap);
-        (instance as any).loadingPromises = new Map<string, Promise<void>>();
+        (instance as any).inFlightLoads = new Map<string, Promise<Record<string, unknown> | null>>();
         (instance as any).requestedNamespaces = new Set<string>();
         (instance as any).instantUnrequestedNamespaceWarnings = new Set<string>();
         (instance as any).signalCache = new Map<string, Signal<string>>();
         (instance as any).scopeCache = new Map<string, Signal<Record<string, unknown> | undefined>>();
+        (instance as any).scopeProxyCache = new WeakMap<object, Map<string, Record<string, unknown>>>();
+        (instance as any).langSwitchEpoch = 0;
         (instance as any).lang = signal(instance._resolveInitialLang(ssrLang));
         (instance as any).ready = computed(() => {
             const dicts = instance.dictionaries();
@@ -189,7 +204,7 @@ export class TranslationService {
                 return undefined;
             }
 
-            // Wrap in proxy for safe deep access
+            // Wrap in memoized proxy for safe deep access
             return this.wrapWithProxy(data, scope);
         });
 
@@ -207,13 +222,42 @@ export class TranslationService {
         key: K,
         params?: TranslationParams<K>,
     ): Signal<string> {
-        // If parameterized, return uncached computed to prevent memory leaks
+        // If parameterized, return uncached computed to prevent memory leaks and resolve plurals
         if (params) {
-            const baseSignal = this.getOrCreateBaseSignal(key);
-            return computed(() => this.interpolate(baseSignal(), params));
+            const namespace = this.getNamespaceFromKey(key);
+            if (namespace) {
+                this.ensureNamespaces([namespace]);
+            }
+            return computed(() => {
+                const value = this.resolveKey(key, params);
+                return this.interpolate(value, params);
+            });
         }
 
         return this.getOrCreateBaseSignal(key);
+    }
+
+    /**
+     * Returns a reactive signal resolving a CLDR plural key for the given `count`.
+     */
+    plural<K extends TranslationKey>(
+        key: K,
+        count: number,
+        params?: TranslationParams<K>,
+    ): Signal<string> {
+        const namespace = this.getNamespaceFromKey(key);
+        if (namespace) {
+            this.ensureNamespaces([namespace]);
+        }
+        const mergedParams: Record<string, string | number> = {
+            count,
+            n: count,
+            ...(params ?? {}),
+        };
+        return computed(() => {
+            const value = this.resolveKey(key, mergedParams, count);
+            return this.interpolate(value, mergedParams);
+        });
     }
 
     /**
@@ -222,12 +266,40 @@ export class TranslationService {
      */
     instant<K extends TranslationKey>(key: K, params?: TranslationParams<K>): string {
         this.requestNamespaceForInstantIfNeeded(key);
-        const value = this.resolveKey(key);
+        const value = this.resolveKey(key, params);
         return params ? this.interpolate(value, params) : value;
     }
 
     /**
-     * Switch language at runtime. Reloads all cached namespaces.
+     * Returns a CLDR pluralized translation string synchronously (non-reactive).
+     */
+    instantPlural<K extends TranslationKey>(
+        key: K,
+        count: number,
+        params?: TranslationParams<K>,
+    ): string {
+        this.requestNamespaceForInstantIfNeeded(key);
+        const mergedParams: Record<string, string | number> = {
+            count,
+            n: count,
+            ...(params ?? {}),
+        };
+        const value = this.resolveKey(key, mergedParams, count);
+        return this.interpolate(value, mergedParams);
+    }
+
+    /**
+     * Selects the CLDR plural form from a `PluralForms` object for `count`
+     * using the current active language (or an explicit `lang` override).
+     */
+    selectPlural(forms: PluralForms, count: number, lang = this.lang()): string {
+        return selectPluralForm(forms, count, lang) ?? '';
+    }
+
+    /**
+     * Switch language at runtime.
+     * Skips namespaces already loaded for `lang` and commits any newly loaded
+     * namespaces + the language signal update in a single synchronous step.
      */
     async setLang(lang: string): Promise<void> {
         if (!this.config.supportedLangs.includes(lang)) {
@@ -237,20 +309,50 @@ export class TranslationService {
             return;
         }
 
-        // Load all currently cached namespaces for the new language
-        const namespacesToLoad = this.getLoadedNamespaces();
-        await this.loadNamespaces(lang, namespacesToLoad);
+        const epoch = ++this.langSwitchEpoch;
+        const targetNamespaces = this.getKnownNamespaces();
+        const existingTargetDict = this.dictionaries().get(lang);
+        const missing = targetNamespaces.filter((ns) => !existingTargetDict?.has(ns));
 
-        // Persist preference
-        if (this.config.storageKey && typeof localStorage !== 'undefined') {
-            localStorage.setItem(this.config.storageKey, lang);
+        let loadedEntries: Array<[string, Record<string, unknown>]> = [];
+        if (missing.length > 0) {
+            const fetched = await Promise.all(
+                missing.map(async (ns): Promise<[string, Record<string, unknown> | null]> => [
+                    ns,
+                    await this.fetchNamespace(lang, ns),
+                ]),
+            );
+            loadedEntries = fetched.filter(
+                (entry): entry is [string, Record<string, unknown>] => entry[1] !== null,
+            );
         }
 
-        this.lang.set(lang);
+        // Single atomic update: commit all loaded namespaces for `lang` before switching `lang`
+        if (loadedEntries.length > 0) {
+            this.dictionaries.update((prev) => {
+                const next = new Map(prev);
+                const langDict = next.get(lang) ?? new Map();
+                const nextLangDict = new Map(langDict);
+                for (const [ns, data] of loadedEntries) {
+                    nextLangDict.set(ns, data);
+                }
+                next.set(lang, nextLangDict);
+                return next;
+            });
+        }
+
+        // Ignore stale switches if a newer setLang() call superseded this one
+        if (epoch !== this.langSwitchEpoch) return;
+
+        writeStorageLanguage(this.config.storageKey, lang);
+        if (this.lang() !== lang) {
+            this.lang.set(lang);
+        }
     }
 
     /**
-     * Pre-load additional namespaces. Auto-deduplicates concurrent loads.
+     * Pre-load additional namespaces. Auto-deduplicates concurrent loads and
+     * retries namespaces whose previous load failed.
      */
     async ensureNamespaces(namespaces: string[]): Promise<void> {
         // Track all requested namespaces (fixes setLang race condition — DT v3 #4)
@@ -270,30 +372,34 @@ export class TranslationService {
 
     // ── Private Methods ──────────────────────────────────────────────
 
-    private _resolveInitialLang(ssrLang?: string): string {
-        // 1. SSR token
-        if (ssrLang) return ssrLang;
+    private resolveLoader(config: TranslationConfig): TranslationLoader {
+        const loader = config.loader ?? config.loaderFactory?.();
+        if (!loader) {
+            throw new Error(
+                '[angular-translation-service] Either `loader` or `loaderFactory` must be provided.',
+            );
+        }
+        return loader;
+    }
 
-        // 2. Persisted preference
-        if (this.config.storageKey && typeof localStorage !== 'undefined') {
-            const stored = localStorage.getItem(this.config.storageKey);
-            if (stored && this.config.supportedLangs.includes(stored)) {
-                return stored;
-            }
+    private _resolveInitialLang(ssrLang?: string): string {
+        // 1. SSR token — must be in supportedLangs
+        if (ssrLang && this.config.supportedLangs.includes(ssrLang)) {
+            return ssrLang;
         }
 
-        // 3. Browser detection
-        if (this.config.detectLanguage && typeof navigator !== 'undefined' && navigator.language) {
-            const browserLang = navigator.language;
-            if (this.config.supportedLangs.includes(browserLang)) {
-                return browserLang;
+        // 2. Persisted preference (wrapped in try/catch)
+        const stored = readStorageLanguage(this.config.storageKey, this.config.supportedLangs);
+        if (stored) {
+            return stored;
+        }
+
+        // 3. Browser detection over navigator.languages -> navigator.language
+        if (this.config.detectLanguage) {
+            const browserMatch = detectBrowserLanguage(this.config.supportedLangs);
+            if (browserMatch) {
+                return browserMatch;
             }
-            // Try base language (e.g., 'pt' from 'pt-BR')
-            const baseLang = browserLang.split('-')[0];
-            const match = this.config.supportedLangs.find(
-                (l) => l === baseLang || l.startsWith(baseLang + '-'),
-            );
-            if (match) return match;
         }
 
         // 4. Default
@@ -312,39 +418,73 @@ export class TranslationService {
         lang: string,
         namespace: string,
     ): Promise<void> {
-        const dedupKey = `${lang}:${namespace}`;
+        const merged = await this.fetchNamespace(lang, namespace);
+        if (!merged) return;
 
-        // Dedup concurrent loads
-        if (this.loadingPromises.has(dedupKey)) {
-            return this.loadingPromises.get(dedupKey)!;
+        // Immutable update — creates new Map references so signal subscribers are notified.
+        // Angular's signal-based CD handles scheduling without forcing appRef.tick().
+        this.dictionaries.update((prev) => {
+            const next = new Map(prev);
+            const langDict = next.get(lang) ?? new Map();
+            const nextLangDict = new Map(langDict);
+            nextLangDict.set(namespace, merged);
+            next.set(lang, nextLangDict);
+            return next;
+        });
+    }
+
+    private fetchNamespace(
+        lang: string,
+        namespace: string,
+    ): Promise<Record<string, unknown> | null> {
+        const dedupKey = `${lang}:${namespace}`;
+        const existing = this.inFlightLoads.get(dedupKey);
+        if (existing) {
+            return existing;
         }
 
-        const loadPromise = this.doLoad(lang, namespace, dedupKey);
-        this.loadingPromises.set(dedupKey, loadPromise);
+        const loadPromise = this.doFetch(lang, namespace, dedupKey);
+        this.inFlightLoads.set(dedupKey, loadPromise);
         return loadPromise;
     }
 
-    private async doLoad(
+    private async doFetch(
         lang: string,
         namespace: string,
         dedupKey: string,
-    ): Promise<void> {
+    ): Promise<Record<string, unknown> | null> {
         try {
             // Build fallback chain: [lang, ...fallbacks]
             const chain = [lang, ...(this.config.fallbackChain?.[lang] ?? [])];
             const uniqueChain = [...new Set(chain)];
 
-            // Fetch all in parallel
-            const results = await Promise.allSettled(
-                uniqueChain.map((l) => this.config.loader(l, namespace)),
-            );
+            // Fetch all in parallel (invoke synchronously to start immediately, catching sync throws)
+            const invokeLoader = (l: string): Promise<Record<string, unknown>> => {
+                try {
+                    return Promise.resolve(this.loader(l, namespace));
+                } catch (err) {
+                    return Promise.reject(err);
+                }
+            };
+            const results = await Promise.allSettled(uniqueChain.map(invokeLoader));
+
+            // Notify loadErrorHandler for any rejected attempt
+            for (let i = 0; i < results.length; i++) {
+                const result = results[i];
+                if (result.status === 'rejected') {
+                    this.config.loadErrorHandler?.(result.reason, {
+                        lang,
+                        namespace,
+                        attemptedLang: uniqueChain[i],
+                    });
+                }
+            }
 
             // Check if at least one fetch succeeded
             const hasData = results.some((r) => r.status === 'fulfilled');
             if (!hasData) {
-                // All fetches failed — do NOT store empty data, let the namespace
-                // remain "unloaded" so client-side can retry via HTTP
-                return;
+                // All fetches failed — leave namespace unloaded so a later ensureNamespaces() can retry
+                return null;
             }
 
             // Deep merge: fallback first, then more specific locale overwrites
@@ -356,27 +496,20 @@ export class TranslationService {
                 }
             }
 
-            // Immutable update — creates new Map references so signal subscribers are notified
-            this.dictionaries.update((prev) => {
-                const next = new Map(prev);
-                const langDict = next.get(lang) ?? new Map();
-                const nextLangDict = new Map(langDict);
-                nextLangDict.set(namespace, merged);
-                next.set(lang, nextLangDict);
-                return next;
-            });
-
-            // In zoneless mode, fetch() isn't patched by Angular so signal
-            // updates from async callbacks don't automatically trigger CD.
-            // Explicitly notify Angular to re-render affected views.
-            this.appRef?.tick();
+            return merged;
         } catch (err) {
+            this.config.loadErrorHandler?.(err, {
+                lang,
+                namespace,
+                attemptedLang: lang,
+            });
             console.error(
                 `[angular-translation-service] Failed to load ${lang}/${namespace}:`,
                 err,
             );
+            return null;
         } finally {
-            this.loadingPromises.delete(dedupKey);
+            this.inFlightLoads.delete(dedupKey);
         }
     }
 
@@ -386,7 +519,7 @@ export class TranslationService {
         }
 
         // Auto-trigger namespace loading
-        const namespace = key.split(this.sep)[0];
+        const namespace = this.getNamespaceFromKey(key);
         if (namespace) {
             this.ensureNamespaces([namespace]);
         }
@@ -426,7 +559,11 @@ export class TranslationService {
         return langDict?.has(namespace) ?? false;
     }
 
-    private resolveKey(key: string): string {
+    private resolveKey(
+        key: string,
+        params?: Record<string, string | number>,
+        explicitCount?: number,
+    ): string {
         const dicts = this.dictionaries(); // auto-tracked by signal
         const currentLang = this.lang();
 
@@ -454,8 +591,24 @@ export class TranslationService {
         const resolved = resolveDottedPath(nsData as Record<string, unknown>, path);
         if (typeof resolved === 'string') return resolved;
 
-        // Leaf is not a string — treat as missing key
+        if (isPluralForms(resolved)) {
+            const count = explicitCount ?? this.extractPluralCount(params);
+            if (count !== undefined) {
+                const selected = selectPluralForm(resolved, count, currentLang);
+                if (selected !== undefined) return selected;
+            }
+        }
+
+        // Leaf is not a resolvable string — treat as missing key
         return this.handleMissingKey(key, currentLang, namespace);
+    }
+
+    private extractPluralCount(params?: Record<string, string | number>): number | undefined {
+        if (!params) return undefined;
+        if (typeof params.count === 'number') return params.count;
+        if (typeof params.n === 'number') return params.n;
+        const numericValues = Object.values(params).filter((v): v is number => typeof v === 'number');
+        return numericValues.length === 1 ? numericValues[0] : undefined;
     }
 
     /**
@@ -480,17 +633,30 @@ export class TranslationService {
     }
 
     /**
-     * Wraps loaded dictionary data in a proxy that:
+     * Wraps loaded dictionary data in a memoized proxy that:
+     * - Returns the same Proxy instance for a given dictionary object + path
      * - Returns real values for existing keys
-     * - Returns createRecursiveProxy with full path for missing keys
+     * - Returns `undefined` for missing keys on plural forms objects so `forms['=0'] ?? forms.other` works
+     * - Returns `createRecursiveProxy` with full path for missing keys on regular objects
      * - Guards Angular internals from getting proxy-wrapped (DT v3 #6)
      */
     private wrapWithProxy(
         data: Record<string, unknown>,
         path: string,
     ): Record<string, unknown> {
+        let byPath = this.scopeProxyCache.get(data);
+        if (!byPath) {
+            byPath = new Map<string, Record<string, unknown>>();
+            this.scopeProxyCache.set(data, byPath);
+        }
+        const cachedProxy = byPath.get(path);
+        if (cachedProxy) {
+            return cachedProxy;
+        }
+
         const self = this;
-        return new Proxy(data, {
+        const isPlural = isPluralForms(data);
+        const proxy = new Proxy(data, {
             get(target, prop: string | symbol): unknown {
                 if (typeof prop === 'symbol') {
                     if (prop === Symbol.toPrimitive) return () => '';
@@ -508,12 +674,15 @@ export class TranslationService {
                 const childPath = path ? `${path}.${prop}` : prop;
 
                 if (value === undefined) {
+                    // For plural form maps, missing optional forms (e.g. '=0', 'many') must remain
+                    // undefined so callers can use `forms['=0'] ?? forms[cat] ?? forms.other`.
+                    if (isPlural) return undefined;
                     // Key not in dictionary — return safe proxy with full path for debugging
                     return createRecursiveProxy(childPath);
                 }
 
                 if (typeof value === 'object' && value !== null) {
-                    // Nested object — wrap recursively with path tracking
+                    // Nested object — wrap recursively with path tracking + memoization
                     return self.wrapWithProxy(value as Record<string, unknown>, childPath);
                 }
 
@@ -525,6 +694,9 @@ export class TranslationService {
                 return true;
             },
         });
+
+        byPath.set(path, proxy);
+        return proxy;
     }
 
     // ── SSR Hooks ──────────────────────────────────────────────────────
@@ -548,12 +720,18 @@ export class TranslationService {
     }
 
     /**
-     * Returns all namespaces ever requested (not just loaded).
-     * This prevents the setLang() race condition where in-flight
-     * namespaces would be skipped during language switch (DT v3 #4).
+     * Returns all namespaces requested or already loaded for the active language.
+     * Ensures setLang() handles both lazy in-flight namespaces and SSR-hydrated ones.
      */
-    private getLoadedNamespaces(): string[] {
-        return [...this.requestedNamespaces];
+    private getKnownNamespaces(): string[] {
+        const known = new Set<string>(this.requestedNamespaces);
+        const currentDict = this.dictionaries().get(this.lang());
+        if (currentDict) {
+            for (const ns of currentDict.keys()) {
+                known.add(ns);
+            }
+        }
+        return [...known];
     }
 
     /**

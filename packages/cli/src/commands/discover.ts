@@ -9,6 +9,7 @@
 
 import { existsSync, readdirSync, readFileSync } from 'fs';
 import { join, resolve } from 'path';
+import { isNamespaceJsonFile } from './utils';
 
 const CONVENTIONS = [
     'src/i18n',
@@ -92,10 +93,11 @@ export function detectLanguages(dir: string): string[] {
         const langs: string[] = [];
 
         for (const entry of entries) {
+            if (entry.startsWith('.')) continue;
             const entryPath = join(dir, entry);
             try {
                 const files = readdirSync(entryPath);
-                if (files.some((f) => f.endsWith('.json'))) {
+                if (files.some(isNamespaceJsonFile)) {
                     langs.push(entry);
                 }
             } catch {

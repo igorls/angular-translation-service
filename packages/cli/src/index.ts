@@ -43,6 +43,7 @@ program
     .option('--i18n <dir>', 'i18n source directory for default language', 'src/i18n/en')
     .option('--src <dir>', 'Source directory to scan for key usage', 'src')
     .option('--namespace <ns>', 'Limit to specific namespace')
+    .option('--strict', 'Exit with code 1 when check findings are reported')
     .action(async (options) => {
         const { checkTranslations } = await import('./commands/check');
         await checkTranslations(options);
@@ -53,6 +54,7 @@ program
     .description('Detect duplicate keys, values, and structural issues')
     .option('-i, --input <dir>', 'i18n source directory', 'src/i18n')
     .option('--default-lang <lang>', 'Reference language (overrides alphabetical detection)')
+    .option('--strict', 'Exit with code 1 when validation issues are found')
     .action(async (options) => {
         const { validateTranslations } = await import('./commands/validate');
         await validateTranslations(options);
