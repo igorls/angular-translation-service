@@ -100,11 +100,11 @@ ${paramDefinitions.join('\n')}
 
 export type I18nTranslationKey = I18nKeys[keyof I18nKeys];
 
-export type TranslationKey = I18nTranslationKey;
+export type TranslationKey = I18nKeys[keyof I18nKeys];
 
 declare module '@angular-translation-service/core' {
   interface TranslationKeyRegistry {
-    keys: I18nTranslationKey;
+    keys: I18nKeys[keyof I18nKeys];
     namespaces: I18nTypes;
     params: I18nParams;
   }

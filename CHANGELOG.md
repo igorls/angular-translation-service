@@ -1,5 +1,13 @@
 # Changelog
 
+## cli 0.5.1 (2026-11-29)
+
+### Fixes
+
+- `ats generate` writes `TranslationKey` and the registry's `keys` as `I18nKeys[keyof I18nKeys]` instead of aliasing
+  `I18nTranslationKey`. The type is the same; the old lines read as a hard-coded key to secret scanners (gitleaks'
+  generic-api-key rule), so every generated file was flagged. Regenerate to pick it up.
+
 ## cli 0.4.7 / docs (2026-07-16)
 
 ### Docs
