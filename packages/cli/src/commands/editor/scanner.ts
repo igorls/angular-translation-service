@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'fs';
 import { relative } from 'path';
 import type { DiscoveryResult } from '../discover';
-import { findFiles } from '../utils';
+import { findFiles, isGeneratedFileContent } from '../utils';
 import { extractKeysFromSource } from '../check';
 import type { UsageCache, UsageEntry, ScanCache, ScanCandidate } from './types';
 
@@ -20,6 +20,7 @@ export async function scanUsage(
         if (filePath.includes('node_modules') || filePath.includes('/dist/') || filePath.includes('.spec.')) continue;
 
         const content = readFileSync(filePath, 'utf-8');
+        if (isGeneratedFileContent(content)) continue;
         const lines = content.split('\n');
         const relPath = relative(process.cwd(), filePath);
 

@@ -1,5 +1,9 @@
-import { describe, it, expect, beforeEach } from 'bun:test';
-import { detectLanguage } from './language-detection';
+import { describe, it, expect } from 'bun:test';
+import {
+    detectLanguage,
+    readStorageLanguage,
+    writeStorageLanguage,
+} from './language-detection';
 
 describe('detectLanguage', () => {
     // ── localStorage detection ────────────────────────────────────────
@@ -81,5 +85,67 @@ describe('detectLanguage', () => {
         // No localStorage, no navigator
         const result = detectLanguage(['en', 'pt-BR'], 'en');
         expect(result).toBe('en');
+    });
+
+    // ── navigator.languages & try/catch storage (U8) ──────────────────
+
+    it('should iterate navigator.languages in preference order', () => {
+        const origNav = globalThis.navigator;
+        Object.defineProperty(globalThis, 'navigator', {
+            value: { language: 'fr-FR', languages: ['fr-FR', 'de-DE', 'pt-PT', 'en'] },
+            writable: true,
+            configurable: true,
+        });
+
+        try {
+            const result = detectLanguage(['en', 'pt-BR'], 'en');
+            expect(result).toBe('pt-BR');
+        } finally {
+            Object.defineProperty(globalThis, 'navigator', {
+                value: origNav,
+                writable: true,
+                configurable: true,
+            });
+        }
+    });
+
+    it('should match navigator.languages case-insensitively', () => {
+        const origNav = globalThis.navigator;
+        Object.defineProperty(globalThis, 'navigator', {
+            value: { language: 'en-US', languages: ['pt-br', 'en-US'] },
+            writable: true,
+            configurable: true,
+        });
+
+        try {
+            const result = detectLanguage(['en', 'pt-BR'], 'en');
+            expect(result).toBe('pt-BR');
+        } finally {
+            Object.defineProperty(globalThis, 'navigator', {
+                value: origNav,
+                writable: true,
+                configurable: true,
+            });
+        }
+    });
+
+    it('should swallow localStorage read/write errors gracefully', () => {
+        const originalLocalStorage = globalThis.localStorage;
+        (globalThis as any).localStorage = {
+            getItem: () => {
+                throw new Error('SecurityError');
+            },
+            setItem: () => {
+                throw new Error('QuotaExceededError');
+            },
+        };
+
+        try {
+            expect(readStorageLanguage('app-lang', ['en', 'pt-BR'])).toBeUndefined();
+            expect(() => writeStorageLanguage('app-lang', 'pt-BR')).not.toThrow();
+            expect(detectLanguage(['en', 'pt-BR'], 'en', { storageKey: 'app-lang' })).toBe('en');
+        } finally {
+            (globalThis as any).localStorage = originalLocalStorage;
+        }
     });
 });

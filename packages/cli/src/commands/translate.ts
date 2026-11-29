@@ -7,7 +7,14 @@
 
 import { existsSync, readdirSync, readFileSync } from 'fs';
 import { join, resolve } from 'path';
-import { collectFlatKeys, writeJsonFile, getNestedValue, setNestedValue } from './utils';
+import {
+    collectFlatKeys,
+    writeJsonFile,
+    getNestedValue,
+    setNestedValue,
+    isNamespaceJsonFile,
+    listNamespaceFiles,
+} from './utils';
 import { resolveDefaultLang } from './resolve-default-lang';
 
 interface TranslateOptions {
@@ -39,9 +46,10 @@ export async function translateKeys(options: TranslateOptions): Promise<void> {
 
     // Discover language directories
     const langDirs = readdirSync(i18nDir).filter((entry) => {
+        if (entry.startsWith('.')) return false;
         const fullPath = join(i18nDir, entry);
         try {
-            return existsSync(fullPath) && readdirSync(fullPath).some((f) => f.endsWith('.json'));
+            return existsSync(fullPath) && readdirSync(fullPath).some(isNamespaceJsonFile);
         } catch {
             return false;
         }
@@ -71,7 +79,7 @@ export async function translateKeys(options: TranslateOptions): Promise<void> {
     console.log('');
 
     // Find all namespaces in default language
-    const defaultFiles = readdirSync(defaultDir).filter((f) => f.endsWith('.json'));
+    const defaultFiles = listNamespaceFiles(defaultDir);
     let totalTranslated = 0;
 
     for (const file of defaultFiles) {

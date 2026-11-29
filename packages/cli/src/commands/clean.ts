@@ -7,7 +7,14 @@
 
 import { existsSync, readdirSync, readFileSync } from 'fs';
 import { join, resolve } from 'path';
-import { collectFlatKeys, writeJsonFile, getNestedValue, removeNestedValue } from './utils';
+import {
+    collectFlatKeys,
+    writeJsonFile,
+    getNestedValue,
+    removeNestedValue,
+    isNamespaceJsonFile,
+    listNamespaceFiles,
+} from './utils';
 import { resolveDefaultLang } from './resolve-default-lang';
 
 interface CleanOptions {
@@ -32,9 +39,10 @@ export async function cleanOrphans(options: CleanOptions): Promise<CleanResult[]
 
     // Discover language directories
     const langDirs = readdirSync(inputDir).filter((entry) => {
+        if (entry.startsWith('.')) return false;
         const fullPath = join(inputDir, entry);
         try {
-            return existsSync(fullPath) && readdirSync(fullPath).some((f) => f.endsWith('.json'));
+            return existsSync(fullPath) && readdirSync(fullPath).some(isNamespaceJsonFile);
         } catch {
             return false;
         }
@@ -60,9 +68,9 @@ export async function cleanOrphans(options: CleanOptions): Promise<CleanResult[]
         const defaultDir = join(inputDir, defaultLang);
         const targetDir = join(inputDir, targetLang);
 
-        const defaultFiles = readdirSync(defaultDir).filter((f) => f.endsWith('.json'));
+        const defaultFiles = listNamespaceFiles(defaultDir);
 
-        for (const file of readdirSync(targetDir).filter((f) => f.endsWith('.json'))) {
+        for (const file of listNamespaceFiles(targetDir)) {
             const ns = file.replace('.json', '');
             const defaultFile = join(defaultDir, file);
             const targetFile = join(targetDir, file);

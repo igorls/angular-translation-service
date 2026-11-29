@@ -5,16 +5,30 @@
  * cross-references with JSON files to detect:
  * - Missing keys: referenced in code but not in JSON
  * - Unused keys: defined in JSON but never referenced in code
+ * - Cross-locale parity drift (CLDR plural-aware)
+ * - Empty translation values
  */
 
 import { readFileSync, existsSync, readdirSync, statSync } from 'fs';
 import { basename, dirname, join, relative, resolve } from 'path';
-import { loadNamespaces, collectFlatKeys, findFiles, getNestedValue } from './utils';
+import {
+    loadNamespaces,
+    collectFlatKeys,
+    collectEmptyKeyPaths,
+    comparePluralExactForms,
+    findFiles,
+    getNestedValue,
+    isGeneratedFileContent,
+    isNamespaceJsonFile,
+    isPluralObject,
+    validatePluralObjectForLocale,
+} from './utils';
 
 interface CheckOptions {
     i18n?: string;
     src?: string;
     namespace?: string;
+    strict?: boolean;
 }
 
 export interface CheckResult {
@@ -61,17 +75,16 @@ interface LocalePack {
  * Extracts translation key references from source code.
  *
  * Patterns detected:
- * - translate('ns:key.path')
- * - instant('ns:key.path')
+ * - translate('ns:key.path') / instant('ns:key.path') / plural('ns:key.path') / instantPlural('ns:key.path')
  * - 'ns:key.path' | translate  (Angular pipe)
- * - select('ns')  → marks all keys in namespace as used
+ * - select('ns')  -> marks all keys in namespace as used
  */
 export function extractKeysFromSource(content: string): { keys: string[]; scopes: string[] } {
     const keys = new Set<string>();
     const scopes: string[] = [];
 
-    // translate('ns:key') and instant('ns:key')
-    const methodRegex = /(?:translate|instant)\s*\(\s*['"]([^'"]+)['"]/g;
+    // translate('ns:key'), instant('ns:key'), plural('ns:key'), instantPlural('ns:key')
+    const methodRegex = /(?:translate|instant|plural|instantPlural)\s*\(\s*['"]([^'"]+)['"]/g;
     let match: RegExpExecArray | null;
     while ((match = methodRegex.exec(content)) !== null) {
         keys.add(match[1]);
@@ -90,7 +103,7 @@ export function extractKeysFromSource(content: string): { keys: string[]; scopes
         keys.add(match[1]);
     }
 
-    // select('ns') → entire namespace used
+    // select('ns') -> entire namespace used
     const selectRegex = /select\s*\(\s*['"]([^'"]+)['"]/g;
     while ((match = selectRegex.exec(content)) !== null) {
         scopes.push(match[1]);
@@ -124,7 +137,7 @@ function extractReferencesFromSource(content: string, file: string): SourceRefer
 
 function directoryHasJsonFiles(dir: string): boolean {
     try {
-        return readdirSync(dir).some((entry) => entry.endsWith('.json'));
+        return readdirSync(dir).some(isNamespaceJsonFile);
     } catch {
         return false;
     }
@@ -133,6 +146,7 @@ function directoryHasJsonFiles(dir: string): boolean {
 function childLocaleDirs(dir: string): Array<{ lang: string; dir: string }> {
     try {
         return readdirSync(dir)
+            .filter((entry) => !entry.startsWith('.'))
             .map((entry) => ({ lang: entry, dir: join(dir, entry) }))
             .filter((entry) => statSync(entry.dir).isDirectory() && directoryHasJsonFiles(entry.dir))
             .sort((a, b) => a.lang.localeCompare(b.lang));
@@ -187,7 +201,43 @@ function formatReference(reference: SourceReference): string {
 }
 
 function collectParityFailures(localePacks: LocalePack[], namespaceFilter?: string): ParityFailure[] {
-    if (localePacks.length < 2) return [];
+    if (localePacks.length === 0) return [];
+
+    const failures: ParityFailure[] = [];
+    const seen = new Set<string>();
+    const pushFailure = (failure: ParityFailure) => {
+        const dedupeKey = `${failure.lang}:${failure.namespace}:${failure.key}:${failure.type}`;
+        if (!seen.has(dedupeKey)) {
+            seen.add(dedupeKey);
+            failures.push(failure);
+        }
+    };
+
+    // Validate each pack's own CLDR plural categories first (even for single-locale packs)
+    for (const pack of localePacks) {
+        for (const [ns, data] of pack.namespaces) {
+            if (namespaceFilter && ns !== namespaceFilter) continue;
+            const nsKeys = pack.keysByNamespace.get(ns) ?? new Set<string>();
+            for (const key of nsKeys) {
+                const value = getNestedValue(data, key);
+                if (isPluralObject(value)) {
+                    const check = validatePluralObjectForLocale(value, pack.lang, key);
+                    for (const missingKey of check.missing) {
+                        pushFailure({ lang: pack.lang, namespace: ns, key: missingKey, type: 'missing' });
+                    }
+                    for (const extraKey of check.extra) {
+                        pushFailure({ lang: pack.lang, namespace: ns, key: extraKey, type: 'extra' });
+                    }
+                }
+            }
+        }
+    }
+
+    if (localePacks.length < 2) {
+        return failures.sort((a, b) =>
+            `${a.namespace}:${a.key}:${a.lang}:${a.type}`.localeCompare(`${b.namespace}:${b.key}:${b.lang}:${b.type}`),
+        );
+    }
 
     const [referencePack, ...targetPacks] = localePacks;
     const namespaceNames = new Set<string>();
@@ -197,28 +247,53 @@ function collectParityFailures(localePacks: LocalePack[], namespaceFilter?: stri
         }
     }
 
-    const failures: ParityFailure[] = [];
     for (const ns of [...namespaceNames].sort()) {
+        const referenceData = referencePack.namespaces.get(ns);
         const referenceKeys = referencePack.keysByNamespace.get(ns) ?? new Set<string>();
 
         for (const targetPack of targetPacks) {
+            const targetData = targetPack.namespaces.get(ns);
             const targetKeys = targetPack.keysByNamespace.get(ns) ?? new Set<string>();
 
             for (const key of referenceKeys) {
                 if (!targetKeys.has(key)) {
-                    failures.push({ lang: targetPack.lang, namespace: ns, key, type: 'missing' });
+                    pushFailure({ lang: targetPack.lang, namespace: ns, key, type: 'missing' });
+                    continue;
+                }
+
+                if (referenceData && targetData) {
+                    const refVal = getNestedValue(referenceData, key);
+                    const targetVal = getNestedValue(targetData, key);
+                    const refPlural = isPluralObject(refVal);
+                    const targetPlural = isPluralObject(targetVal);
+
+                    if (refPlural && targetPlural) {
+                        const exactDiff = comparePluralExactForms(refVal, targetVal, key);
+                        for (const missingExact of exactDiff.missing) {
+                            pushFailure({ lang: targetPack.lang, namespace: ns, key: missingExact, type: 'missing' });
+                        }
+                        for (const extraExact of exactDiff.extra) {
+                            pushFailure({ lang: targetPack.lang, namespace: ns, key: extraExact, type: 'extra' });
+                        }
+                    } else if (refPlural && !targetPlural) {
+                        pushFailure({ lang: targetPack.lang, namespace: ns, key, type: 'missing' });
+                    } else if (!refPlural && targetPlural) {
+                        pushFailure({ lang: targetPack.lang, namespace: ns, key, type: 'extra' });
+                    }
                 }
             }
 
             for (const key of targetKeys) {
                 if (!referenceKeys.has(key)) {
-                    failures.push({ lang: targetPack.lang, namespace: ns, key, type: 'extra' });
+                    pushFailure({ lang: targetPack.lang, namespace: ns, key, type: 'extra' });
                 }
             }
         }
     }
 
-    return failures.sort((a, b) => `${a.namespace}:${a.key}:${a.lang}:${a.type}`.localeCompare(`${b.namespace}:${b.key}:${b.lang}:${b.type}`));
+    return failures.sort((a, b) =>
+        `${a.namespace}:${a.key}:${a.lang}:${a.type}`.localeCompare(`${b.namespace}:${b.key}:${b.lang}:${b.type}`),
+    );
 }
 
 function collectEmptyValues(localePacks: LocalePack[], namespaceFilter?: string): LocaleKeyIssue[] {
@@ -228,10 +303,8 @@ function collectEmptyValues(localePacks: LocalePack[], namespaceFilter?: string)
         for (const [namespace, data] of pack.namespaces) {
             if (namespaceFilter && namespace !== namespaceFilter) continue;
 
-            for (const key of collectFlatKeys(data)) {
-                if (getNestedValue(data, key) === '') {
-                    emptyValues.push({ lang: pack.lang, namespace, key });
-                }
+            for (const key of collectEmptyKeyPaths(data)) {
+                emptyValues.push({ lang: pack.lang, namespace, key });
             }
         }
     }
@@ -290,7 +363,7 @@ export async function checkTranslations(options: CheckOptions): Promise<CheckRes
         if (file.includes('.spec.') || file.includes('node_modules')) continue;
 
         const content = readFileSync(file, 'utf-8');
-        if (content.includes('Auto-generated by angular-translation-service CLI')) continue;
+        if (isGeneratedFileContent(content)) continue;
 
         const { keys, scopes } = extractKeysFromSource(content);
         const sourceReferences = extractReferencesFromSource(content, file);
@@ -443,7 +516,12 @@ export async function checkTranslations(options: CheckOptions): Promise<CheckRes
         console.log(`✅ All ${definedKeys.size} keys are valid — no missing or unused translations.`);
     }
 
-    console.log(`references checked: ${references.length}; missing: ${referenceFailures.length}; total failures: ${referenceFailures.length + parityFailures.length + emptyValues.length}`);
+    const totalFailures = referenceFailures.length + parityFailures.length + emptyValues.length;
+    console.log(`references checked: ${references.length}; missing: ${referenceFailures.length}; total failures: ${totalFailures}`);
+
+    if (options.strict && (totalFailures > 0 || missing.length > 0)) {
+        process.exit(1);
+    }
 
     return {
         missing,

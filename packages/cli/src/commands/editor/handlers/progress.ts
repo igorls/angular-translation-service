@@ -1,6 +1,6 @@
-import { existsSync, readdirSync, readFileSync } from 'fs';
+import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
-import { collectFlatKeys } from '../../utils';
+import { collectFlatKeys, listNamespaceFiles } from '../../utils';
 import { getNestedValue } from '../helpers';
 import { parseProvideTranslationConfig } from './config';
 import type { HandlerContext } from '../types';
@@ -15,9 +15,7 @@ export async function handleProgress(
     const defaultDir = join(ctx.discovery.i18nDir, defaultLang);
 
     // Count reference keys
-    const refFiles = existsSync(defaultDir)
-        ? readdirSync(defaultDir).filter((f) => f.endsWith('.json'))
-        : [];
+    const refFiles = listNamespaceFiles(defaultDir);
 
     const refKeys: Record<string, string[]> = {};
     let totalRefKeys = 0;

@@ -9,7 +9,7 @@
 
 import { readFileSync } from 'fs';
 import { relative, resolve } from 'path';
-import { findFiles } from './utils';
+import { findFiles, isGeneratedFileContent } from './utils';
 
 // ─── Types ──────────────────────────────────────────────────
 
@@ -527,6 +527,7 @@ export async function scanTemplates(options: ScanOptions): Promise<ScanResult> {
         if (filePath.includes('.spec.') || filePath.includes('.test.')) continue;
 
         const content = readFileSync(filePath, 'utf-8');
+        if (isGeneratedFileContent(content)) continue;
         const relPath = relative(process.cwd(), filePath);
 
         // Extract text content candidates

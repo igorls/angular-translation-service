@@ -1,6 +1,6 @@
-import { existsSync, readdirSync, readFileSync } from 'fs';
+import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
-import { findFiles } from '../../utils';
+import { findFiles, listNamespaceFiles } from '../../utils';
 import type { HandlerContext } from '../types';
 
 /**
@@ -52,7 +52,7 @@ export async function handleConfig(
     for (const lang of ctx.discovery.languages) {
         const langDir = join(ctx.discovery.i18nDir, lang);
         if (!existsSync(langDir)) { namespaceInfo[lang] = []; continue; }
-        const files = readdirSync(langDir).filter((f) => f.endsWith('.json'));
+        const files = listNamespaceFiles(langDir);
         namespaceInfo[lang] = files.map((f) => f.replace('.json', ''));
     }
 

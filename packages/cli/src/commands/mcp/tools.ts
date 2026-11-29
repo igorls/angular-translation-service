@@ -6,9 +6,9 @@
  * the in-memory caches (usage, scan), same as the editor web UI.
  */
 
-import { existsSync, readdirSync, readFileSync } from 'fs';
+import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
-import { collectFlatKeys, writeJsonFile } from '../utils';
+import { collectFlatKeys, listNamespaceFiles, writeJsonFile } from '../utils';
 import { getNestedValue, setNestedValue, removeNestedKey } from '../editor/helpers';
 import { parseProvideTranslationConfig } from '../editor/handlers/config';
 import { scanUsage, runHardcodedScan } from '../editor/scanner';
@@ -293,7 +293,7 @@ async function handleGetConfig(ctx: MCPContext) {
     for (const lang of ctx.discovery.languages) {
         const langDir = join(ctx.discovery.i18nDir, lang);
         if (!existsSync(langDir)) { namespaceInfo[lang] = []; continue; }
-        namespaceInfo[lang] = readdirSync(langDir).filter(f => f.endsWith('.json')).map(f => f.replace('.json', ''));
+        namespaceInfo[lang] = listNamespaceFiles(langDir).map(f => f.replace('.json', ''));
     }
 
     const allNamespaces = [...new Set(Object.values(namespaceInfo).flat())].sort();
@@ -314,7 +314,7 @@ async function handleGetProgress(ctx: MCPContext) {
     const defaultLang = appConfig.defaultLang || ctx.discovery.languages[0];
     const defaultDir = join(ctx.discovery.i18nDir, defaultLang);
 
-    const refFiles = existsSync(defaultDir) ? readdirSync(defaultDir).filter(f => f.endsWith('.json')) : [];
+    const refFiles = listNamespaceFiles(defaultDir);
     const refKeys: Record<string, string[]> = {};
     let totalRefKeys = 0;
 
@@ -359,7 +359,7 @@ async function handleGetProgress(ctx: MCPContext) {
 async function handleValidate(ctx: MCPContext) {
     const defaultLang = ctx.discovery.languages[0];
     const defaultDir = join(ctx.discovery.i18nDir, defaultLang);
-    const refFiles = existsSync(defaultDir) ? readdirSync(defaultDir).filter(f => f.endsWith('.json')) : [];
+    const refFiles = listNamespaceFiles(defaultDir);
 
     const issues: Array<{ lang: string; namespace: string; type: string; key: string }> = [];
 
@@ -544,7 +544,7 @@ async function handleListMissing(ctx: MCPContext, params: Record<string, unknown
 
     if (!existsSync(defaultDir)) return { missing: [], total: 0 };
 
-    const refFiles = readdirSync(defaultDir).filter(f => f.endsWith('.json'));
+    const refFiles = listNamespaceFiles(defaultDir);
     const missing: Array<{ namespace: string; key: string; sourceValue: string }> = [];
 
     for (const file of refFiles) {
@@ -761,7 +761,7 @@ async function handleTranslateStale(ctx: MCPContext, params: Record<string, unkn
     if (!existsSync(defaultDir)) return { stale: [], total: 0, message: 'Default language directory not found.' };
 
     const hashes = readHashes(ctx, targetLang);
-    const refFiles = readdirSync(defaultDir).filter(f => f.endsWith('.json'));
+    const refFiles = listNamespaceFiles(defaultDir);
     const staleEntries: Array<{ namespace: string; key: string; sourceValue: string; reason: string }> = [];
 
     for (const file of refFiles) {
