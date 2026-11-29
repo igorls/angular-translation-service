@@ -1,12 +1,43 @@
 # Changelog
 
-## cli 0.5.1 (2026-11-29)
+## cli 0.5.1 / core 0.4.0 (2026-11-29)
 
-### Fixes
+CLI 0.5.0 was never published: this release carries its changes and the 0.5.1 fix.
 
-- `ats generate` writes `TranslationKey` and the registry's `keys` as `I18nKeys[keyof I18nKeys]` instead of aliasing
-  `I18nTranslationKey`. The type is the same; the old lines read as a hard-coded key to secret scanners (gitleaks'
-  generic-api-key rule), so every generated file was flagged. Regenerate to pick it up.
+### Core 0.4.0
+
+- **CLDR plurals.** A key can hold plural forms (`zero`, `one`, `two`, `few`, `many`, `other`, and exact `=N`).
+  `plural(key, n)` (a signal) and `instantPlural(key, n)` pick the form with `Intl.PluralRules` for the active
+  language, and a missing optional form falls back to `other`.
+- **Loading.**
+  - `loaderFactory` creates the loader inside Angular's injection context, so it can `inject()` services such as
+    `HttpClient`.
+  - `loadErrorHandler(error, { lang, namespace, attemptedLang })` hears every failed load. A namespace that failed
+    stays unloaded, and the next `ensureNamespaces()` tries it again.
+  - Concurrent loads of the same namespace share one fetch.
+- **`setLang()` is atomic.** It skips namespaces already loaded for the language, then commits the new namespaces
+  and the language in one step. A switch superseded by a newer one is dropped.
+- **Initial language.** The order is the SSR token, then the saved preference, then `navigator.languages` and
+  `navigator.language`, each checked against the supported languages. Reading storage can no longer throw.
+- **Zoneless apps.** Updates go through signals, with no forced `ApplicationRef.tick()`.
+- **Scope proxies are memoized** per dictionary and path.
+- **Typed parameters.** `TranslationParams` gives each key's placeholder parameters when generated types are
+  registered.
+
+### CLI 0.5.0
+
+- `ats check --strict` exits with code 1 when it reports findings.
+- `check` skips generated files by their generator header, not by name, and ignores dotfiles such as
+  `.ats-hashes.json`.
+- `ats validate` checks CLDR plural parity per locale. It reports missing forms, a mismatched `=0`, extra forms and
+  empty forms.
+- `ats generate` writes the plural form types and each key's `TranslationParams`.
+
+### CLI 0.5.1
+
+- `ats generate` writes `TranslationKey` and the registry's `keys` as `I18nKeys[keyof I18nKeys]` instead of
+  aliasing `I18nTranslationKey`. The type is the same, but the old lines read as a hard-coded key to secret scanners
+  (gitleaks' generic-api-key rule), so every generated file was flagged. Regenerate to pick it up.
 
 ## cli 0.4.7 / docs (2026-07-16)
 
